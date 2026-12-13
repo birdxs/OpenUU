@@ -1,0 +1,50 @@
+# OpenUU 自建服务（无 Caddy 版）：协调服务 + 中继服务两个容器，
+# HTTPS 反向代理由你自己的 Nginx / OpenResty / 1Panel 等处理。
+#
+# 使用前先通过 GitHub Actions「手动构建协调服务镜像」把 openuu-coord
+# 镜像推送到 GHCR / Docker Hub，然后：
+#
+#   cd deploy
+#   docker compose -f docker-compose.no-caddy.yml up -d
+#
+# 反向代理目标（宿主机上的反代）：
+#   coord.yourdomain.com  ->  http://127.0.0.1:8787
+#   relay.yourdomain.com  ->  http://127.0.0.1:3340   （需开启 WebSocket 升级）
+#
+# 注意：8787 / 3340 只绑定宿主机回环地址，不直接暴露公网。
+# 如果你的反代也跑在 Docker 容器里，127.0.0.1 指的是反代容器自身，
+# 需要改用宿主机 IP、把反代加入本 compose 的网络，或去掉下面的 127.0.0.1: 前缀。
+#
+# 防火墙 / 安全组需放行：
+#   TCP 80、443（你的反代）、UDP 3478、7842（STUN / QUIC 地址探测）
+
+services:
+  openuu-coord:
+    # 默认拉 GHCR 镜像；想用 Docker Hub 时设置环境变量，例如：
+    #   OPENUU_COORD_IMAGE=docker.io/<你的DockerHub用户名>/openuu-coord:latest
+    image: ${OPENUU_COORD_IMAGE:-ghcr.io/birdxs/openuu-coord:latest}
+    container_name: openuu-coord
+    restart: unless-stopped
+    environment:
+      - OPENUU_COORD_BIND=0.0.0.0:8787
+      - OPENUU_COORD_DATA=/app/data/devices.json
+      - RUST_LOG=info
+    volumes:
+      - coord_data:/app/data
+    ports:
+      - "127.0.0.1:${OPENUU_COORD_PORT:-8787}:8787"
+
+  iroh-relay:
+    image: n0computer/iroh-relay:latest
+    container_name: openuu-iroh-relay
+    restart: unless-stopped
+    command: ["--dev"]
+    ports:
+      # HTTP/WebSocket 中继（由你的反代以 HTTPS 443 对外）
+      - "127.0.0.1:${OPENUU_RELAY_PORT:-3340}:3340"
+      # STUN / QUIC 地址探测，必须 UDP 公网可达
+      - "3478:3478/udp"
+      - "7842:7842/udp"
+
+volumes:
+  coord_data:

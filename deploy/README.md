@@ -42,3 +42,52 @@ curl https://coord.yourdomain.com/health
 - 保持勾选 **「保留全球公共节点作为终极兜底」**
 
 保存后，被控端（Host）启动即自动注册本机 **9 位数字设备码**；控制端（Client）只需输入这 9 位设备码 + 首次配对口令即可秒连，后续在「已信任设备」列表点击即可免密一键重连。
+
+---
+
+## 手动构建协调服务镜像并自行反代（无 Caddy）
+
+上游只提供了中继容器镜像（`n0computer/iroh-relay`），协调服务 `openuu-coord` 需要自己构建。本 fork 增加了 GitHub Actions 手动工作流，可把协调服务镜像（`linux/amd64` + `linux/arm64`）同时推送到 GHCR 和 Docker Hub。
+
+### 1. 配置 Docker Hub 凭据（只需一次）
+
+在仓库 **Settings → Secrets and variables → Actions** 中添加：
+
+- **Variables**：`DOCKERHUB_USERNAME` = 你的 Docker Hub 用户名（用作镜像命名空间）
+- **Secrets**：`DOCKERHUB_TOKEN` = Docker Hub 的 Access Token（在 Docker Hub 账号设置中创建，权限选 **Read & Write**）
+
+GHCR 使用工作流内置的 `GITHUB_TOKEN` 登录，无需额外配置。首次推送后如果 GHCR 包是私有的，在 GitHub 个人主页 **Packages → openuu-coord → Package settings** 里把可见性改成 Public，服务器才能免登录拉取。
+
+### 2. 手动触发构建
+
+在仓库 **Actions → 手动构建协调服务镜像 → Run workflow**：
+
+- **镜像版本标签**留空时使用 `VERSION` 文件，如 `v0.11.0`；也可以填自定义标签
+- 默认同时推送 `latest` 标签
+
+推送结果：
+
+- `ghcr.io/birdxs/openuu-coord:<标签>`
+- `docker.io/<你的DockerHub用户名>/openuu-coord:<标签>`
+
+### 3. 部署两个容器（自行处理反代）
+
+```bash
+cd deploy
+docker compose -f docker-compose.no-caddy.yml up -d
+curl http://127.0.0.1:8787/health
+```
+
+想改用 Docker Hub 镜像时：
+
+```bash
+OPENUU_COORD_IMAGE=docker.io/<你的DockerHub用户名>/openuu-coord:latest \
+  docker compose -f docker-compose.no-caddy.yml up -d
+```
+
+然后在你自己的 Nginx / OpenResty 等反代中配置：
+
+- `coord.yourdomain.com` → `http://127.0.0.1:8787`
+- `relay.yourdomain.com` → `http://127.0.0.1:3340`（必须开启 WebSocket 升级）
+
+8787 / 3340 只绑定宿主机回环地址，不直接暴露公网；防火墙只需放行反代的 TCP 80/443，以及中继的 UDP 3478、7842。客户端里填的 Coord URL / Relay URL 与上面 Caddy 方案相同，均为 `https://` 域名。
