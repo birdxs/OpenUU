@@ -1,0 +1,149 @@
+name: 手动构建协调服务镜像
+
+# 手动触发：构建 openuu-coord（9 位设备码协调/信令服务）多架构镜像，
+# 同时推送到 GHCR 和 Docker Hub。
+#
+# 首次使用前，在仓库 Settings → Secrets and variables → Actions 中配置：
+#   - Variables: DOCKERHUB_USERNAME（Docker Hub 用户名，作为镜像命名空间）
+#   - Secrets:   DOCKERHUB_TOKEN（Docker Hub Access Token，需 Read & Write 权限）
+# GHCR 使用内置 GITHUB_TOKEN 登录，无需额外配置。
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "镜像版本标签（留空则使用 VERSION 文件，如 v0.11.0）"
+        required: false
+        default: ""
+        type: string
+      push_latest:
+        description: "同时推送 latest 标签"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-coord-image
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      GHCR_IMAGE: ghcr.io/${{ github.repository_owner }}/openuu-coord
+      DOCKERHUB_IMAGE: docker.io/${{ vars.DOCKERHUB_USERNAME }}/openuu-coord
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Docker Hub configuration
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          missing=0
+          if [ -z "$DOCKERHUB_USERNAME" ]; then
+            echo "::error::未配置仓库变量 DOCKERHUB_USERNAME。请在 Settings → Secrets and variables → Actions → Variables 中添加，值为你的 Docker Hub 用户名。"
+            missing=1
+          fi
+          if [ -z "$DOCKERHUB_TOKEN" ]; then
+            echo "::error::未配置仓库密钥 DOCKERHUB_TOKEN。请在 Docker Hub 创建 Read & Write 权限的 Access Token 后，添加到 Settings → Secrets and variables → Actions → Secrets。"
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+          if ! printf '%s' "$DOCKERHUB_USERNAME" | grep -Eq '^[a-z0-9][a-z0-9_-]*$'; then
+            echo "::error::DOCKERHUB_USERNAME 格式不正确：Docker Hub 用户名只能包含小写字母、数字、下划线和连字符。"
+            exit 1
+          fi
+
+      - name: Resolve image tag
+        id: version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="v$(tr -d '[:space:]' < VERSION)"
+          fi
+          if ! printf '%s' "$tag" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'; then
+            echo "::error::镜像标签不合法：$tag"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "将推送标签：$tag"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ${{ env.GHCR_IMAGE }}
+            ${{ env.DOCKERHUB_IMAGE }}
+          flavor: |
+            latest=false
+          tags: |
+            type=raw,value=${{ steps.version.outputs.tag }}
+            type=raw,value=latest,enable=${{ inputs.push_latest }}
+          labels: |
+            org.opencontainers.image.title=openuu-coord
+            org.opencontainers.image.description=OpenUU 9-digit device code coordination (signaling) service
+
+      - name: Build and push multi-arch image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.coord
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=openuu-coord
+          cache-to: type=gha,mode=max,scope=openuu-coord
+          provenance: false
+          sbom: false
+
+      - name: Write summary
+        env:
+          IMAGE_TAG: ${{ steps.version.outputs.tag }}
+          PUSH_LATEST: ${{ inputs.push_latest }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "## openuu-coord 镜像已推送"
+            echo ""
+            echo "- 架构：\`linux/amd64\`、\`linux/arm64\`"
+            echo "- GHCR：\`${GHCR_IMAGE}:${IMAGE_TAG}\`"
+            echo "- Docker Hub：\`${DOCKERHUB_IMAGE}:${IMAGE_TAG}\`"
+            if [ "$PUSH_LATEST" = "true" ]; then
+              echo "- 同时更新了两个仓库的 \`latest\` 标签"
+            fi
+            echo "- Digest：\`${DIGEST}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
